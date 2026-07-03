@@ -1,0 +1,243 @@
+---
+title: "1_data_generation"
+output: html_document
+date: "2026-07-02"
+---
+
+```{r setup, include=FALSE}
+
+library(ggplot2)
+library(MASS)
+library(dplyr)
+library(MBESS)
+library(nlraa)
+library(boot)
+library(readxl)
+library(ggpubr)
+library(ggpointdensity)
+library(nlme)
+library(lmerTest)
+library(mgcv)
+library(nlraa)
+
+set.seed(123)
+
+model <- function(time,sex){
+  (10-6 + 0.15*sex)/(1+exp(-0.2*(time-40+ 1.5*sex))  ) + 6
+}
+
+n_subjects <- 50
+phi <- 1      # Larger = faster decay
+sigma <- 0.5
+
+dat <- list()
+
+for(i in 1:n_subjects){
+
+  # Random number of observations
+  n_i <- sample(3:6, 1)
+
+increments <- c(0, cumsum(runif(n_i - 1, 1, 10)))
+start <- runif(1, 10, 80 - max(increments))
+time <- start + increments
+  
+  sex <- ifelse(runif(1)<0.5, 1, 0)
+
+
+  # Mean trajectory (optional)
+  mu <- model(time, sex)
+
+  # Exponential correlation matrix
+  R <- exp(-phi * abs(outer(time, time, "-")))
+  
+  # Covariance matrix
+  Sigma <- cor2cov(R, rep(sigma^2, nrow(R)))
+  
+  # Simulate observations
+  y <- MASS::mvrnorm(1, mu = mu, Sigma = Sigma)
+  
+
+  dat[[i]] <- data.frame(
+    id = i,
+    time = time,
+    y = y, 
+    sex = rep(sex, length(time))
+  )
+}
+
+dat <- bind_rows(dat)
+
+g <- ggplot(dat) + 
+   geom_point(aes(x =time, y = y, group = id), alpha = 0.8) +
+  geom_line(aes(x =time, y = y, group = id), alpha = 0.3) + theme_bw()
+
+
+
+```
+
+```{r fit baseline function, include=FALSE}
+
+n_bootstrap <- 100
+
+model_baseline <- function(time, a,b,c,d){
+  (a-d)/(1+exp(-c*(time+b)) ) + d 
+}
+
+nls_fit <- nls(y ~ model_baseline(time, a,b,c,d), 
+                        data=dat, 
+                        start = c(  a=10, b=-40, c=0.2, d=6))
+
+c_nls <- coef(nls_fit)
+
+
+gnls_fit <- gnls(y ~ model_baseline(time, a,b,c,d), 
+                      data=dat, 
+                      start = c(  a=c_nls[['a']], b=c_nls[['b']], c=c_nls[['c']], d=c_nls[['d']]),
+                      correlation = corCAR1( form=~time|id),
+                     )
+ 
+
+fixed_effects <- coef(gnls_fit)
+time_seq <- seq(min(dat$time, na.rm = T), max(dat$time, na.rm=T), length.out=100)
+fixed_df <- data.frame( time=dat$time, 
+                        fitted = model_baseline(dat$time,
+                                           fixed_effects["a"], 
+                                           fixed_effects["b"], 
+                                           fixed_effects["c"], 
+                                           fixed_effects["d"]))
+
+
+fna <- function(x) model_baseline(dat$time,coef(x)[1], coef(x)[2], coef(x)[3], coef(x)[4])
+values_time_seq <- boot_gnls(gnls_fit, f = fna, R = n_bootstrap)
+ci_over_time <- confint(values_time_seq, type = "perc")
+
+df_plot <- cbind(dat, fitted = fixed_df$fitted, lower_limit = ci_over_time[, 1], upper_limit = ci_over_time[, 2])
+
+
+
+p <- ggplot(data=df_plot) + 
+  geom_point(aes(x = time, y = y, group = id), color='grey', alpha = 0.5) + 
+  geom_line( aes(x = time, y = y, group = id) ,color='grey', linetype = 'dashed', alpha=0.5) + 
+  geom_line(aes(x=time, y=fitted), color='cyan4', linewidth=1)+ 
+  geom_ribbon(aes(time, ymin = lower_limit , ymax =upper_limit), fill = "cyan4", alpha = 0.3) + 
+  theme_bw() + 
+  theme(legend.position = "none", 
+        text = element_text(family = "Arial", size = 10), 
+          axis.title = element_text(family = "Arial",size = 10),
+          axis.text = element_text(family = "Arial",size = 10),
+          legend.text = element_text(family = "Arial",size = 10),
+          legend.title = element_text(family = "Arial",size = 10)) +  
+ # scale_x_continuous(breaks = seq(2, 15, by = 1)) + #+ facet_wrap(~id)
+labs(x="time", y="y")
+
+```
+
+```{r fit function with sex as covariate, include=FALSE}
+
+
+
+n_bootstrap = 100 # for parameter estimation
+
+
+model_sex <- function(time,sex, a,b,c,d, e, f){
+  (a-d+e*sex)/(1+exp(-c*(time+b + f*sex)) ) + d 
+}
+
+
+
+nls_sex <- nls(y ~ model_sex(time,sex, a,b,c,d, e,f), 
+                        data=dat, 
+                        start = c(  a=10, b=-40, c=0.2, d=6, e=0.1, f = 1),
+ 
+)
+
+c_sex <- coef(nls_sex)
+
+gnls_sex <- gnls(y ~ model_sex(time,sex, a,b,c,d,e,f), 
+                      data=dat, 
+                      start = c(  a=c_sex[['a']], 
+                                  b=c_sex[['b']], 
+                                  c=c_sex[['c']], 
+                                  d=c_sex[['d']], 
+                                  e=c_sex[['e']], 
+                                  f=c_sex[['f']]),
+                      correlation = corCAR1( form=~time|id),
+                     )
+
+
+
+
+
+
+fixed_effects <- coef(gnls_sex)
+time_seq <- seq(min(dat$time, na.rm = T), max(dat$time, na.rm=T), length.out=100)
+
+
+fixed_girl <- data.frame( time=dat[ dat$sex==1, ]$time, 
+                        fitted = model_sex(dat[(dat$sex==1), ]$time,
+                                            dat[ (dat$sex==1), ]$sex,
+                                           fixed_effects["a"],    
+                                           fixed_effects["b"], 
+                                           fixed_effects["c"], 
+                                           fixed_effects["d"], 
+                                           fixed_effects["e"], 
+                                           fixed_effects["f"]))
+
+fixed_boy <- data.frame( time=dat[ dat$sex==0, ]$time, 
+                        fitted = model_sex(dat[(dat$sex==0), ]$time,
+                                            dat[ (dat$sex==0), ]$sex,
+                                           fixed_effects["a"],    
+                                           fixed_effects["b"], 
+                                           fixed_effects["c"], 
+                                           fixed_effects["d"], 
+                                           fixed_effects["e"], 
+                                           fixed_effects["f"]))
+
+
+#clean 
+
+boot_for_ci <- boot_gnls(gnls_sex, R=n_bootstrap)
+ci_sex_difference <- confint(boot_for_ci, type = "perc")
+
+P_e <- sum(boot_for_ci$t[,5]<0)/length(boot_for_ci$t[,5])
+P_f <- sum(boot_for_ci$t[,6]<0)/length(boot_for_ci$t[,6])
+
+df_boy <- cbind(dat[dat$sex==0, ], fitted = fixed_boy$fitted)
+df_girl <- cbind(dat[dat$sex==1, ], fitted = fixed_girl$fitted)
+
+p <- ggplot() + 
+  geom_line( data=dat, aes(x = time, y = y, group = id) ,color='gray', linetype = 'dashed', alpha=0.5) + 
+  geom_point(data = df_boy, aes(x=time, y=y), color='steelblue', size=1, alpha=0.13)+ 
+  geom_point(data = df_girl, aes(x=time, y=y), color='brown2', size=1, alpha=0.13) + 
+
+  geom_line(data = df_boy, aes(x=time, y=fitted), color='steelblue', size=1)+ 
+  geom_line(data = df_girl, aes(x=time, y=fitted), color='brown2', size=1)+
+    geom_point(aes(x = Inf, y = Inf, color = "Male fetus"), size = 0, show.legend = TRUE) +
+  geom_point(aes(x = Inf, y = Inf, color = "Female fetus"), size = 0, show.legend = TRUE) +
+  scale_color_manual(name = "", values = c("Male fetus" = "steelblue", "Female fetus" = "brown2")) +   guides(color = guide_legend(override.aes = list(size = 5))) + 
+  theme_bw() + 
+labs(x="time", y="y") + 
+  theme(
+        text = element_text(family = "Arial", size = 10), 
+          axis.title = element_text(family = "Arial",size = 10),
+          axis.text = element_text(family = "Arial",size = 10),
+          legend.text = element_text(family = "Arial",size = 10),
+          legend.title = element_text(family = "Arial",size = 10), 
+        legend.position = c(0.8, 0.1),   # x=80% across, y=20% up from bottom
+    legend.background = element_rect(fill = alpha("white", 0.0), color = NA) 
+        ) #+
+      #annotate("text", x = 82, y = 10, label = "*", size = 8, color = "black") 
+
+p_running_mean <- ggplot(data=dat) + 
+  geom_line( aes(x = time, y = y, group = id) ,color='gray', linetype = 'dashed', alpha=0.5) + 
+  geom_point(data = df_boy, aes(x=time, y=y), color='blue', size=1, alpha=0.13)+ 
+  geom_smooth(data = df_boy, aes(x=time, y=y),method = "loess", color = "blue", se = FALSE) + 
+  geom_point(data = df_girl, aes(x=time, y=y), color='red', size=1, alpha=0.13) + 
+  geom_smooth(data = df_girl,aes(x=time, y=y), method = "loess", color = "red", se = FALSE)+
+  scale_linetype_manual( name = "", values = c("Male" = "solid", "Female" = "solid")) +
+  theme_bw() + 
+labs(x="GA", y="log GDF15 [pg/mL]") + 
+  theme(legend.key.size =  unit(0.4, "in")) 
+
+
+```
